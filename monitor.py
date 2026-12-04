@@ -691,6 +691,64 @@ def main():
     except Exception as e:
         log(f'Rescate de evaluaciones omitido ({type(e).__name__}: {e}).')
 
+    # --- PASO 1d: reparar huecos que el rescate no alcanza ----------------
+    # Hay barras que quedan sin evaluar aunque esten en el log: aquellas cuya
+    # barra anterior nunca llego a escribirse, de modo que no existe ninguna
+    # banda emitida que las apunte. El 3-dic-2026 es el caso de manual: BTC
+    # cerro en 52.760 tras caer un 14% y la fila quedo en NaN porque el 2-dic
+    # el monitor no corrio. Dejarlo asi sesga la cobertura HACIA ARRIBA, porque
+    # excluye justo el dia que fallo.
+    #
+    # Aqui si hay que reconstruir, y conviene decir en que se diferencia del
+    # rescate: esta banda NUNCA se emitio ni quedo en un commit. Es lo que el
+    # modelo ACTUAL habria dicho con los datos de entonces. Por eso va marcada
+    # 'reconstruido' y no debe sumarse a la cobertura publicada sin declararlo.
+    # El tope mantiene esto en huecos recientes: reconstruir meses de historia
+    # con un modelo que ha cambiado de version seria reescribir el pasado.
+    MAX_REPARAR = 40
+    if len(hist_log) and 'dentro_banda_95' in hist_log.columns:
+        for _c in ('dentro_banda_95', 'sigma_emitida', 'error_vol_%',
+                   'banda_lo_95', 'banda_hi_95', 'origen'):
+            if _c not in hist_log.columns:
+                hist_log[_c] = None
+            hist_log[_c] = hist_log[_c].astype(object)
+        _tsl = pd.to_datetime(hist_log['fecha'], errors='coerce')
+        _sin = [i for i in range(len(hist_log))
+                if pd.isna(hist_log['dentro_banda_95'].iloc[i])
+                and pd.notna(_tsl.iloc[i]) and _tsl.iloc[i] != last_date][-MAX_REPARAR:]
+        _rep = 0
+        for _i in _sin:
+            _t = _tsl.iloc[_i]
+            _p = px.index.searchsorted(_t, side='left')
+            if _p <= 0 or _p >= len(px.index) or px.index[_p] != _t:
+                continue
+            _dant = d[d.index < _t]
+            if len(_dant) < CONFIG['HAR_M'] + 10:
+                continue
+            try:
+                _ca = ciclo_har(_dant, float(px['close'].iloc[_p - 1]))
+            except Exception:
+                continue
+            _cl = float(px['close'].iloc[_p])
+            _lo, _hi, _sg = _ca['banda_lo'], _ca['banda_hi'], _ca['sigma_hoy']
+            _er = None
+            try:
+                _rvv = float(d['rv'].loc[_t])
+                if np.isfinite(_sg) and _sg > 0:
+                    _er = round(float(_rvv / _sg - 1) * 100, 1)
+            except (KeyError, TypeError, ValueError):
+                pass
+            hist_log.iloc[_i, hist_log.columns.get_loc('dentro_banda_95')] = bool(_lo <= _cl <= _hi)
+            hist_log.iloc[_i, hist_log.columns.get_loc('sigma_emitida')] = round(_sg, 6)
+            hist_log.iloc[_i, hist_log.columns.get_loc('error_vol_%')] = _er
+            hist_log.iloc[_i, hist_log.columns.get_loc('banda_lo_95')] = round(_lo, 2)
+            hist_log.iloc[_i, hist_log.columns.get_loc('banda_hi_95')] = round(_hi, 2)
+            hist_log.iloc[_i, hist_log.columns.get_loc('origen')] = 'reconstruido'
+            _rep += 1
+        if _rep:
+            log(f'Reparacion por reconstruccion: {_rep} barra(s) sin banda previa. '
+                'Marcadas origen=reconstruido (no son bandas pre-registradas).')
+
     MAX_RELLENO = 40
     filas_relleno = []
     dentro_banda, sigma_emitida, error_vol = None, None, None
