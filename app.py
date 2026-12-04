@@ -1613,10 +1613,16 @@ if run_forecast:
 
         st.session_state['hist_regime'] = hist_regime
         st.session_state['train_window_used'] = len(hist_regime)
-        regime_label = f"{len(hist_regime)} días de entrenamiento"
+        # len(hist_regime) cuenta BARRAS, no dias: en 4h, 1303 barras son 217 dias.
+        # El rotulo decia "dias" y multiplicaba por seis la ventana aparente.
+        _n_barras = len(hist_regime)
+        _n_dias = _n_barras / max(1, bpd())
+        regime_label = (f"{_n_barras} barras de entrenamiento"
+                        + (f" (~{_n_dias:.0f} días)" if bpd() > 1 else " (días)"))
         if len(hist_regime) < 500 * bpd():
             st.warning(
-                f"⚠️ Ventana corta ({len(hist_regime)} días). Con menos de ~500 observaciones "
+                f"⚠️ Ventana corta ({_n_barras} barras ≈ {_n_dias:.0f} días). "
+                "Con menos de ~500 observaciones "
                 "la cobertura de las bandas se degrada: en pruebas cayó al 87% frente al 95% "
                 "nominal, es decir SUBESTIMANDO el riesgo. Usa 'Producción (750 días)' para "
                 "operar; esta opción es exploratoria.")
@@ -2188,13 +2194,21 @@ if st.session_state.get('listo') and all(k in st.session_state for k in _CLAVES)
                 if _barras_atraso >= 2 and _hb:
                     _hb_ts = pd.Timestamp(_hb['ran_at_utc']).tz_localize(None)
                     _hb_h = (pd.Timestamp.utcnow().tz_localize(None) - _hb_ts).total_seconds() / 3600
-                    if _hb_h < _bar_h * 2:
-                        # Corrio hace poco: el problema son los DATOS, no el workflow.
+                    # Dos condiciones, antes solo una. (1) El umbral era _bar_h*2:
+                    # en 4h eso tolera 8h de silencio, o sea DOS corridas perdidas,
+                    # y daba el monitor por vivo cuando ya estaba caido. (2) Culpar
+                    # al proveedor exige que el propio monitor haya visto los datos
+                    # estancados; con stale=False el monitor dice que la fuente le
+                    # respondio bien, asi que el retraso es que no ha vuelto a correr.
+                    # El 3-dic la app mostraba "los datos no avanzan" con el latido a
+                    # 7.3h y stale=False: culpaba a Kraken de un fallo del cron.
+                    if _hb_h < _bar_h * 1.5 and _hb.get('stale', False):
+                        # Corrio hace poco y VIO la fuente estancada: son los DATOS.
                         st.error(
                             f"🔴 **El monitor corre, pero los datos no avanzan.** "
                             f"Última corrida: hace {_hb_h:.1f}h · última barra obtenida: "
                             f"`{_hb.get('last_bar')}` · fuente: `{_hb.get('source')}`"
-                            + ("  ·  marcada como **estancada**" if _hb.get('stale') else "")
+                            + "  ·  marcada como **estancada**"
                             + ".\n\n**Qué revisar:** no es el workflow —está corriendo— sino la "
                             "fuente de precios. Si `fuente` dice *cache*, ninguna API respondió; "
                             "si dice Kraken o CryptoCompare pero la barra no cambia, el proveedor "
@@ -2202,10 +2216,15 @@ if st.session_state.get('listo') and all(k in st.session_state for k in _CLAVES)
                     else:
                         st.error(
                             f"🔴 **El monitor lleva {_barras_atraso} {_unidad} sin correr.** "
-                            f"Último latido: {_hb_ts.strftime('%Y-%m-%d %H:%M')} UTC.\n\n"
+                            f"Último latido: {_hb_ts.strftime('%Y-%m-%d %H:%M')} UTC "
+                            f"(hace {_hb_h:.1f}h) · fuente entonces: `{_hb.get('source')}` "
+                            f"· datos estancados: `{bool(_hb.get('stale'))}`.\n\n"
                             "**Qué revisar:** GitHub → *Actions* → el workflow de esta "
-                            "temporalidad. Si está en rojo, el paso fallido dice la causa; si no "
-                            "hay corridas, el cron se pausó y basta un *Run workflow*.")
+                            "temporalidad. El cron de Actions es *best-effort*: bajo carga "
+                            "GitHub descarta corridas programadas sin avisar y sin dejarlas "
+                            "en rojo, así que la ausencia de corridas es el síntoma más "
+                            "probable. Un *Run workflow* manual recupera la barra y, desde "
+                            "v4.2, el monitor rellena las barras que se perdió.")
                 elif _barras_atraso >= 2:
                     st.error(
                         f"🔴 **El monitor lleva {_barras_atraso} {_unidad} sin escribir.** "

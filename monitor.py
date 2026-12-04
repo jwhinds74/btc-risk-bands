@@ -96,7 +96,9 @@ def conditional_sigma(v):
 
 # Version del motor. CAMBIALA con cada modificacion del modelo: sin esto el
 # track record mezcla versiones y la cobertura acumulada deja de significar nada.
-MODEL_VERSION = f'HAR-RV-4.1-{BAR}'
+# 4.2: ventanas de emit_band alineadas con CONFIG (cambia la sigma emitida en
+# 4h y 8h, no en 1d) + relleno de barras pendientes con marca de origen.
+MODEL_VERSION = f'HAR-RV-4.2-{BAR}'
 
 ALERTS = []
 
@@ -386,10 +388,15 @@ def emit_band(coef, d, z_pool, last_close, drift=0.0, n_sim=None, seed=None):
     """
     n_sim = n_sim or CONFIG['N_BOOTSTRAP']
     rng = np.random.default_rng(seed or CONFIG['SEED'])
+    # VENTANAS ALINEADAS (v4.2). Estaban fijas en 5 y 22 BARRAS, correcto solo
+    # en 1d (BPD=1). En 4h el modelo se ajustaba con componentes de 30 y 132
+    # barras y la banda se calculaba con 5 y 22: los coeficientes se aplicaban
+    # a unas features que no eran las suyas, y la sigma emitida no correspondia
+    # al modelo estimado. Deben salir de CONFIG, igual que build_har_dataset.
     fila = pd.DataFrame([{
         'rv_d': float(d['rv'].iloc[-1]),
-        'rv_w': float(d['rv'].iloc[-5:].mean()),
-        'rv_m': float(d['rv'].iloc[-22:].mean()),
+        'rv_w': float(d['rv'].iloc[-CONFIG['HAR_W']:].mean()),
+        'rv_m': float(d['rv'].iloc[-CONFIG['HAR_M']:].mean()),
     }])
     sigma_har = float(predict_har(coef, fila)[0])
     sigma, piso_activo = sigma_con_piso(sigma_har, d)
@@ -397,6 +404,152 @@ def emit_band(coef, d, z_pool, last_close, drift=0.0, n_sim=None, seed=None):
     precios = last_close * np.exp(drift + z * sigma)
     return (float(np.percentile(precios, 2.5)), float(np.percentile(precios, 97.5)),
             float(np.median(precios)), sigma, sigma_har, piso_activo)
+
+
+def rescatar_evaluaciones(hist_log, px, d, bar_id):
+    """Evalua las bandas que SI se emitieron en vivo pero nunca se contrastaron.
+
+    Cada corrida guardaba en su fila la banda que emitia para la barra siguiente
+    ('banda_lo_95_hoy' / 'banda_hi_95_hoy' / 'sigma_hoy'), y esa fila quedo en un
+    commit con fecha inmutable ANTES de conocerse el resultado. La banda estaba
+    pre-registrada. Lo que fallaba era el contraste: PASO 2 solo evaluaba si
+    last_forecast apuntaba exactamente a la barra recien bajada, asi que cada vez
+    que el cron se saltaba una corrida la evaluacion se perdia para siempre.
+
+    No hay que reconstruir nada: la banda existe y esta firmada. Solo hay que
+    buscar su barra objetivo -la siguiente barra REAL del mercado, no la
+    siguiente fila del log- y compararla con el cierre. Verificado sobre las 88
+    filas que si se evaluaron en vivo: en las 88 la banda que las evaluo es
+    exactamente el 'banda_lo_95_hoy' de la barra anterior.
+
+    Devuelve (hist_log, n_rellenadas, n_anadidas).
+    """
+    if not len(hist_log) or 'banda_lo_95_hoy' not in hist_log.columns:
+        return hist_log, 0, 0
+    hl = hist_log.copy()
+    # Estas columnas se rellenan en sitio con bool/float/str mezclados. Si pandas
+    # las leyo como float64 (porque hasta ahora solo tenian 1.0/0.0/NaN), asignar
+    # un bool revienta con "Invalid value 'True' for dtype 'float64'". A object.
+    for c in ('dentro_banda_95', 'sigma_emitida', 'error_vol_%',
+              'banda_lo_95', 'banda_hi_95', 'origen'):
+        if c not in hl.columns:
+            hl[c] = None
+        hl[c] = hl[c].astype(object)
+    ts = pd.to_datetime(hl['fecha'], errors='coerce')
+    pos_de = {t: i for i, t in enumerate(ts) if pd.notna(t)}
+    nuevas, rellenadas = [], 0
+
+    for i, b in enumerate(ts):
+        if pd.isna(b):
+            continue
+        try:
+            lo = float(hl['banda_lo_95_hoy'].iloc[i])
+            hi = float(hl['banda_hi_95_hoy'].iloc[i])
+            sg = float(hl['sigma_hoy'].iloc[i])
+        except (TypeError, ValueError):
+            continue
+        if not (np.isfinite(lo) and np.isfinite(hi)):
+            continue
+        p = px.index.searchsorted(b, side='right')
+        if p >= len(px.index):
+            continue
+        t = px.index[p]
+        cierre = float(px['close'].iloc[p])
+        dentro = bool(lo <= cierre <= hi)
+        err = None
+        try:
+            rv = float(d['rv'].loc[t])
+            if np.isfinite(sg) and sg > 0:
+                err = round(float(rv / sg - 1) * 100, 1)
+        except (KeyError, TypeError, ValueError):
+            pass
+
+        j = pos_de.get(t)
+        if j is None and p >= len(px.index) - 1:
+            # Ultima barra cerrada: la fila la emite la corrida normal.
+            continue
+        if j is not None:
+            # La barra ya esta en el log pero sin evaluar: se completa en sitio.
+            if pd.isna(hl['dentro_banda_95'].iloc[j]):
+                hl.iloc[j, hl.columns.get_loc('dentro_banda_95')] = dentro
+                hl.iloc[j, hl.columns.get_loc('sigma_emitida')] = round(sg, 6)
+                hl.iloc[j, hl.columns.get_loc('error_vol_%')] = err
+                hl.iloc[j, hl.columns.get_loc('banda_lo_95')] = round(lo, 2)
+                hl.iloc[j, hl.columns.get_loc('banda_hi_95')] = round(hi, 2)
+                hl.iloc[j, hl.columns.get_loc('origen')] = 'vivo'
+                rellenadas += 1
+            continue
+
+        # La barra nunca llego a escribirse. La banda si existia: se anade la
+        # fila con la evaluacion y nada mas. Las columnas de diagnostico quedan
+        # vacias a proposito: inventarlas seria fabricar historia.
+        nuevas.append({
+            'fecha': str(t.date() if bar_id == '1d' else t),
+            'bar': bar_id, 'cierre': round(cierre, 2),
+            'dentro_banda_95': dentro, 'sigma_emitida': round(sg, 6),
+            'error_vol_%': err,
+            'banda_lo_95': round(lo, 2), 'banda_hi_95': round(hi, 2),
+            'model_version': hl['model_version'].iloc[i] if 'model_version' in hl.columns else None,
+            'fuente': hl['fuente'].iloc[i] if 'fuente' in hl.columns else None,
+            'origen': 'vivo_recuperado',
+        })
+
+    if nuevas:
+        hl = pd.concat([hl, pd.DataFrame(nuevas)], ignore_index=True)
+        hl['_o'] = pd.to_datetime(hl['fecha'], errors='coerce')
+        hl = hl.sort_values('_o', kind='stable').drop(columns='_o').reset_index(drop=True)
+    return hl, rellenadas, len(nuevas)
+
+
+def ciclo_har(d_hasta, base_close):
+    """Un ciclo completo del motor: ajuste, recalibracion MZ y banda a 1 barra.
+
+    Extraido de PASO 3 (v4.2) sin cambiar una linea de su logica. Existe para
+    que el relleno de barras pendientes (PASO 1c) recorra el MISMO codigo que
+    la emision en vivo: si divergieran, las filas reconstruidas no serian
+    comparables con las emitidas en su momento y el track record mezclaria dos
+    modelos distintos bajo la misma columna.
+
+    `d_hasta` debe terminar en la barra ANTERIOR a la que se pronostica, y
+    `base_close` ser el cierre de esa misma barra. emit_band usa semilla fija,
+    asi que reconstruir una banda pasada da el mismo resultado bit a bit.
+    """
+    d_fit = d_hasta.tail(CONFIG['TRAIN_WINDOW']) if len(d_hasta) > CONFIG['TRAIN_WINDOW'] else d_hasta
+    coef = fit_har(d_fit)
+    sig_hist = predict_har(coef, d_fit)
+
+    mz_a, mz_b = 0.0, 1.0
+    try:
+        _w = min(CONFIG['MZ_WINDOW'], len(d_fit))
+        _f = np.asarray(sig_hist[-_w:], dtype=float)
+        _r = np.asarray(d_fit['y'].values[-_w:], dtype=float)
+        if len(_f) >= 100 and np.std(_f) > 0:
+            _A = np.c_[np.ones(len(_f)), _f]
+            _c, *_ = np.linalg.lstsq(_A, _r, rcond=None)
+            if 0.5 <= _c[1] <= 1.6:
+                mz_a, mz_b = float(_c[0]), float(_c[1])
+    except Exception as e:
+        log(f'Recalibracion MZ omitida ({type(e).__name__})')
+
+    z_pool = (d_fit['ret'].values / np.maximum(sig_hist, EPS))
+    z_pool = z_pool[np.isfinite(z_pool)][-CONFIG['CALIB_DAYS']:]
+
+    banda_lo, banda_hi, centro, sigma_cruda, sigma_har_raw, piso_activo = emit_band(
+        coef, d_fit, z_pool, base_close, drift=0.0)
+    sigma_hoy = max(mz_a + mz_b * sigma_cruda, EPS)
+    if sigma_cruda > EPS and abs(sigma_hoy - sigma_cruda) > 1e-9:
+        _esc = sigma_hoy / sigma_cruda
+        banda_lo = base_close * np.exp(np.log(banda_lo / base_close) * _esc)
+        banda_hi = base_close * np.exp(np.log(banda_hi / base_close) * _esc)
+
+    return {
+        'coef': coef, 'd_fit': d_fit, 'z_pool': z_pool,
+        'mz_a': mz_a, 'mz_b': mz_b,
+        'banda_lo': float(banda_lo), 'banda_hi': float(banda_hi),
+        'centro': float(centro), 'sigma_cruda': float(sigma_cruda),
+        'sigma_har_raw': float(sigma_har_raw), 'sigma_hoy': float(sigma_hoy),
+        'piso_activo': bool(piso_activo),
+    }
 
 
 def ks_drift(d):
@@ -493,73 +646,173 @@ def main():
         except Exception:
             pass
 
-    # --- PASO 2: evaluar el forecast de AYER contra la realidad -------------
-    dentro_banda, sigma_emitida, error_vol = None, None, None
+    def _id(ts):
+        return str(ts.date() if CONFIG['BAR'] == '1d' else ts)
+
     prev = None
     if os.path.exists(CONFIG['LAST_FORECAST']):
         try:
             prev = json.load(open(CONFIG['LAST_FORECAST']))
         except Exception as e:
-            log(f'last_forecast.json ilegible ({type(e).__name__}) — se omite la evaluacion.')
+            log(f'last_forecast.json ilegible ({type(e).__name__}) - se omite la evaluacion.')
 
-    if prev:
-        target = prev.get('target_date')
-        _id_actual = str(last_date.date() if CONFIG['BAR'] == '1d' else last_date)
-        if target == _id_actual:
-            lo, hi = float(prev['banda_lo_95']), float(prev['banda_hi_95'])
-            dentro_banda = bool(lo <= last_close <= hi)
-            sigma_emitida = float(prev.get('sigma', float('nan')))
-            rv_real = float(d['rv'].iloc[-1])
-            if np.isfinite(sigma_emitida) and sigma_emitida > 0:
-                error_vol = round(float(rv_real/sigma_emitida - 1)*100, 1)
-            log(f'Evaluacion de ayer -> cierre {last_close:,.0f} | banda [{lo:,.0f}, {hi:,.0f}] '
-                f'-> dentro={dentro_banda} | vol emitida {sigma_emitida:.4f} vs real {rv_real:.4f}')
+    hist_log = pd.DataFrame()
+    if os.path.exists(CONFIG['HEALTH_LOG']):
+        try:
+            hist_log = pd.read_csv(CONFIG['HEALTH_LOG'])
+        except Exception:
+            hist_log = pd.DataFrame()
+
+    # --- PASO 1c: RELLENO DE BARRAS PENDIENTES (v4.2) ----------------------
+    # El monitor evaluaba UNA barra por corrida y solo si last_forecast apuntaba
+    # exactamente a ella. Cuando el cron de GitHub Actions se salta corridas -y
+    # se las salta: en 4h cumplio 18 de 60 programadas en diez dias- la cadena
+    # se rompe, 'target' deja de coincidir y la barra queda sin evaluar PARA
+    # SIEMPRE. El track record de 4h dejo de crecer el 14-nov: 39 filas escritas
+    # despues, ninguna evaluada.
+    #
+    # Aqui se recorren todas las barras cerradas desde la ultima registrada. La
+    # banda de cada una se reconstruye con ciclo_har sobre datos ESTRICTAMENTE
+    # anteriores, asi que no hay look-ahead: es la misma banda que se habria
+    # emitido, con semilla fija y codigo identico.
+    #
+    # Pero NO es lo mismo que una banda emitida y sellada en su momento: el
+    # codigo pudo cambiar entre medias. Por eso cada fila lleva 'origen', y la
+    # app debe poder separar la cobertura en vivo de la reconstruida. Sin esa
+    # marca el relleno contaminaria silenciosamente la unica prueba auditable
+    # que tiene el producto.
+    # Primero lo que no hay que reconstruir: las bandas emitidas en vivo que
+    # nunca se contrastaron por el hueco en la cadena.
+    try:
+        hist_log, _n_rell, _n_nuev = rescatar_evaluaciones(hist_log, px, d, CONFIG['BAR'])
+        if _n_rell or _n_nuev:
+            log(f'Rescate de evaluaciones: {_n_rell} fila(s) completada(s), '
+                f'{_n_nuev} barra(s) anadida(s). Bandas pre-registradas, no reconstruidas.')
+    except Exception as e:
+        log(f'Rescate de evaluaciones omitido ({type(e).__name__}: {e}).')
+
+    MAX_RELLENO = 40
+    filas_relleno = []
+    dentro_banda, sigma_emitida, error_vol = None, None, None
+    banda_eval_lo, banda_eval_hi, origen_eval = None, None, 'vivo'
+
+    _ult_log = None
+    if len(hist_log) and 'fecha' in hist_log.columns:
+        try:
+            _ult_log = pd.Timestamp(str(hist_log['fecha'].iloc[-1]))
+        except Exception:
+            _ult_log = None
+
+    _pend = [t for t in px.index if (_ult_log is None or t > _ult_log)]
+    if _ult_log is not None and len(_pend) > MAX_RELLENO:
+        log(f'Relleno limitado a las ultimas {MAX_RELLENO} barras de {len(_pend)} pendientes.')
+        _pend = _pend[-MAX_RELLENO:]
+
+    if len(_pend) > 1:
+        log(f'{len(_pend)-1} barra(s) pendiente(s) de evaluar antes de {_id(last_date)}: '
+            'se reconstruyen.')
+
+    _ciclo_prev = None
+    for _t in _pend:
+        _i = px.index.get_loc(_t)
+        if _i == 0:
+            continue
+        _base_ts = px.index[_i - 1]
+        _base_close = float(px['close'].iloc[_i - 1])
+        _close_t = float(px['close'].iloc[_i])
+
+        # Banda vigente para _t: la emitida en vivo si last_forecast la apunta,
+        # si no la del ciclo anterior del bucle, si no una reconstruida.
+        if prev and prev.get('target_date') == _id(_t):
+            _lo = float(prev['banda_lo_95']); _hi = float(prev['banda_hi_95'])
+            _sig = float(prev.get('sigma', float('nan'))); _org = 'vivo'
+        elif _ciclo_prev is not None:
+            _lo, _hi = _ciclo_prev['banda_lo'], _ciclo_prev['banda_hi']
+            _sig = _ciclo_prev['sigma_hoy']; _org = 'reconstruido'
         else:
-            log(f'last_forecast apunta a {target} pero la ultima barra es {_id_actual}: '
-                'sin evaluacion en esta corrida (probable hueco en la cadena).')
+            _d_ant = d[d.index < _t]
+            if len(_d_ant) < CONFIG['HAR_M'] + 10:
+                continue
+            _ca = ciclo_har(_d_ant, _base_close)
+            _lo, _hi = _ca['banda_lo'], _ca['banda_hi']
+            _sig = _ca['sigma_hoy']; _org = 'reconstruido'
+
+        _dentro = bool(_lo <= _close_t <= _hi)
+        _err = None
+        try:
+            _rv = float(d['rv'].loc[_t])
+            if np.isfinite(_sig) and _sig > 0:
+                _err = round(float(_rv / _sig - 1) * 100, 1)
+        except Exception:
+            pass
+
+        if _t == last_date:
+            # La barra actual la escriben los PASO 3 y 4 como siempre.
+            dentro_banda, sigma_emitida, error_vol = _dentro, _sig, _err
+            banda_eval_lo, banda_eval_hi, origen_eval = _lo, _hi, _org
+            log(f'Evaluacion -> cierre {_close_t:,.0f} | banda [{_lo:,.0f}, {_hi:,.0f}] '
+                f'-> dentro={_dentro} | origen={_org}')
+            break
+
+        # Barra intermedia: se reconstruye tambien lo que el monitor habria
+        # emitido EN ella, que es ademas la banda con que se evalua la siguiente.
+        _d_hasta = d[d.index <= _t]
+        if len(_d_hasta) < CONFIG['HAR_M'] + 10:
+            continue
+        _ciclo_prev = ciclo_har(_d_hasta, _close_t)
+        try:
+            _reg, _regc = detect_regime(px.loc[:_t])
+        except Exception:
+            _reg, _regc = None, None
+        try:
+            _ksp = ks_drift(_d_hasta)
+        except Exception:
+            _ksp = float('nan')
+
+        filas_relleno.append({
+            'fecha': _id(_t), 'bar': CONFIG['BAR'], 'cierre': round(_close_t, 2),
+            'dentro_banda_95': _dentro,
+            'sigma_emitida': None if not np.isfinite(_sig) else round(float(_sig), 6),
+            'error_vol_%': _err,
+            'banda_lo_95': round(_lo, 2), 'banda_hi_95': round(_hi, 2),
+            'sigma_hoy': round(_ciclo_prev['sigma_hoy'], 6),
+            'mz_b': round(_ciclo_prev['mz_b'], 4),
+            'train_window': int(len(_ciclo_prev['d_fit'])),
+            'sigma_har_crudo': round(_ciclo_prev['sigma_har_raw'], 6),
+            'piso_activo': bool(_ciclo_prev['piso_activo']),
+            'b_d': round(float(_ciclo_prev['coef'][1]), 4),
+            'banda_lo_95_hoy': round(_ciclo_prev['banda_lo'], 2),
+            'banda_hi_95_hoy': round(_ciclo_prev['banda_hi'], 2),
+            'regimen_actual': _reg, 'regimen_cambio': _regc,
+            'ks_drift_pvalue': None if not np.isfinite(_ksp) else round(float(_ksp), 4),
+            # Las capas de alerta son ex post y dependen de noticias del momento:
+            # reconstruirlas seria inventar. Quedan vacias a proposito.
+            'riesgo_nivel': None, 'riesgo_capas': None, 'riesgo_shock': None,
+            'model_version': MODEL_VERSION, 'fuente': source,
+            'origen': 'reconstruido',
+        })
+
+    if filas_relleno:
+        log(f'{len(filas_relleno)} fila(s) reconstruida(s) y anadida(s) al track record.')
+        ALERTS.append(
+            f'{len(filas_relleno)} barra(s) se evaluaron por reconstruccion: el cron se '
+            'salto corridas. Marcadas como origen=reconstruido.')
+        hist_log = pd.concat([hist_log, pd.DataFrame(filas_relleno)], ignore_index=True)
 
     # --- PASO 3: reajustar HAR y emitir el forecast de HOY ------------------
     # VENTANA ACOTADA (v1.3). Antes se ajustaba sobre TODO el historial (9 anos).
     # La validacion econometrica dio CUSUM fuera de banda (1,62 vs 0,95) y un
     # coeficiente mensual con CV del 135% entre ventanas rodantes: mezclar 2017
     # con 2026 es mezclar mercados incompatibles.
-    d_fit = d.tail(CONFIG['TRAIN_WINDOW']) if len(d) > CONFIG['TRAIN_WINDOW'] else d
-    coef = fit_har(d_fit)
-    sig_hist = predict_har(coef, d_fit)
-
-    # RECALIBRACION MINCER-ZARNOWITZ (v1.3). La validacion dio b=0,833 y sesgo
-    # +7,9%: el modelo SOBRERREACCIONA a los cambios de volatilidad. Se corrige
-    # con la propia regresion MZ estimada sobre el pasado observado.
-    mz_a, mz_b = 0.0, 1.0
-    try:
-        _w = min(CONFIG['MZ_WINDOW'], len(d_fit))
-        _f = np.asarray(sig_hist[-_w:], dtype=float)
-        _r = np.asarray(d_fit['y'].values[-_w:], dtype=float)
-        if len(_f) >= 100 and np.std(_f) > 0:
-            _A = np.c_[np.ones(len(_f)), _f]
-            _c, *_ = np.linalg.lstsq(_A, _r, rcond=None)
-            # Solo se aplica si la correccion es moderada; una pendiente absurda
-            # indicaria un problema de datos, no un sesgo a corregir.
-            if 0.5 <= _c[1] <= 1.6:
-                mz_a, mz_b = float(_c[0]), float(_c[1])
-    except Exception as e:
-        log(f'Recalibracion MZ omitida ({type(e).__name__})')
-
-    z_pool = (d_fit['ret'].values / np.maximum(sig_hist, EPS))
-    z_pool = z_pool[np.isfinite(z_pool)][-CONFIG['CALIB_DAYS']:]
-
-    # SIN DERIVA (v1.3): la banda se centra en el ultimo cierre. El termino de
-    # deriva la desplazaba y sugeria direccion sin haber sido validado.
-    banda_lo, banda_hi, centro, sigma_cruda, sigma_har_raw, piso_activo = emit_band(
-        coef, d_fit, z_pool, last_close, drift=0.0)
+    _c = ciclo_har(d, last_close)
+    coef, d_fit, z_pool = _c['coef'], _c['d_fit'], _c['z_pool']
+    mz_a, mz_b = _c['mz_a'], _c['mz_b']
+    banda_lo, banda_hi, centro = _c['banda_lo'], _c['banda_hi'], _c['centro']
+    sigma_cruda, sigma_har_raw = _c['sigma_cruda'], _c['sigma_har_raw']
+    sigma_hoy, piso_activo = _c['sigma_hoy'], _c['piso_activo']
     if piso_activo:
         log(f'Piso de volatilidad ACTIVO: HAR daba {sigma_har_raw*100:.2f}%/dia, '
             f'el piso EWMA-{VOL_FLOOR_SPAN} eleva a {sigma_cruda*100:.2f}%/dia')
-    sigma_hoy = max(mz_a + mz_b * sigma_cruda, EPS)
-    if sigma_cruda > EPS and abs(sigma_hoy - sigma_cruda) > 1e-9:
-        _esc = sigma_hoy / sigma_cruda
-        banda_lo = last_close * np.exp(np.log(banda_lo / last_close) * _esc)
-        banda_hi = last_close * np.exp(np.log(banda_hi / last_close) * _esc)
 
     log(f'HAR-RV ajustado sobre {len(d_fit)} dias: c={coef[0]:.5f} b_d={coef[1]:.3f} '
         f'b_w={coef[2]:.3f} b_m={coef[3]:.3f} | {len(z_pool)} residuos')
@@ -613,13 +866,6 @@ def main():
     regimen, regimen_cambio = detect_regime(px)
     ks_p = ks_drift(d)
 
-    hist_log = pd.DataFrame()
-    if os.path.exists(CONFIG['HEALTH_LOG']):
-        try:
-            hist_log = pd.read_csv(CONFIG['HEALTH_LOG'])
-        except Exception:
-            hist_log = pd.DataFrame()
-
     row = {
         'fecha': str(last_date.date() if CONFIG['BAR'] == '1d' else last_date),
         'bar': CONFIG['BAR'],
@@ -627,8 +873,8 @@ def main():
         'dentro_banda_95': dentro_banda,
         'sigma_emitida': None if sigma_emitida is None else round(sigma_emitida, 6),
         'error_vol_%': error_vol,
-        'banda_lo_95': None if prev is None else prev.get('banda_lo_95'),
-        'banda_hi_95': None if prev is None else prev.get('banda_hi_95'),
+        'banda_lo_95': None if banda_eval_lo is None else round(banda_eval_lo, 2),
+        'banda_hi_95': None if banda_eval_hi is None else round(banda_eval_hi, 2),
         'sigma_hoy': round(sigma_hoy, 6),
         'mz_b': round(mz_b, 4),
         'train_window': int(len(d_fit)),
@@ -645,6 +891,7 @@ def main():
         'riesgo_shock': riesgo['shock']['ratio'] if riesgo else None,
         'model_version': MODEL_VERSION,
         'fuente': source,
+        'origen': origen_eval,
     }
 
     # Metricas rodantes 90d (incluyendo la fila de hoy)
@@ -665,9 +912,14 @@ def main():
             'banda_lo_95', 'banda_hi_95', 'sigma_hoy', 'banda_lo_95_hoy',
             'banda_hi_95_hoy', 'mz_b', 'train_window', 'sigma_har_crudo',
             'piso_activo', 'b_d',
-            'riesgo_nivel', 'riesgo_capas', 'riesgo_shock', 'model_version', 'fuente']
+            'riesgo_nivel', 'riesgo_capas', 'riesgo_shock', 'model_version', 'fuente',
+            'origen']
     out = pd.concat([hist_log, pd.DataFrame([row])], ignore_index=True)
     out = out.reindex(columns=[c for c in cols if c in out.columns or c in row])
+    # Las filas anteriores a v4.2 no tienen 'origen' y todas fueron emitidas en
+    # vivo: se marcan como tales para que la columna sea legible de principio a fin.
+    if 'origen' in out.columns:
+        out['origen'] = out['origen'].fillna('vivo')
     # LATIDO (v4.1). Se escribe en TODA corrida, incluso si la fila se descarta
     # por datos estancados. Sin el, "el monitor no corrio" y "corrio pero la
     # fuente no avanzo" son indistinguibles desde la app, que era justo la
