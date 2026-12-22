@@ -569,6 +569,21 @@ def archivo_cache():
     return f'btc_ohlcv_cache{sufijo()}.csv'
 
 
+def a_bool(serie):
+    """Convierte la columna de aciertos a booleano de verdad.
+
+    'dentro_banda_95' arrastra DOS codificaciones: 1.0/0.0, que escribian las
+    versiones hasta la 4.1, y True/False, que escribe la 4.2. Al releer el CSV
+    pandas entrega la columna mezclada como TEXTO, y en Python bool('False') es
+    True: cualquier cadena no vacia lo es. Con .astype(bool) toda violacion
+    contaba como acierto y la cobertura salia 100%, que fue justo lo que mostro
+    la app el 10-dic sobre 585 observaciones. Nunca usar .astype(bool) aqui.
+    """
+    return (serie.astype(str).str.strip().str.lower()
+            .map({'true': True, '1.0': True, '1': True, 'si': True,
+                  'false': False, '0.0': False, '0': False, 'no': False}))
+
+
 def archivo_health_log():
     return f'monitoring/health_log{sufijo()}.csv'
 
@@ -2252,11 +2267,25 @@ if st.session_state.get('listo') and all(k in st.session_state for k in _CLAVES)
                                    "forecast previo contra el que comparar.")
                 with k2:
                     if _n_eval >= 30:
-                        _cacc = hl['dentro_banda_95'].dropna().astype(bool).mean() * 100
-                        st.metric("Cobertura acumulada", f"{_cacc:.0f}%",
-                                  f"n = {_n_eval} días", delta_color="off")
+                        _ok = a_bool(hl['dentro_banda_95']).dropna()
+                        _org = (hl['origen'] if 'origen' in hl.columns
+                                else pd.Series(['vivo'] * len(hl), index=hl.index))
+                        _pre = _ok[_org.reindex(_ok.index).isin(['vivo', 'vivo_recuperado'])]
+                        # Titular = solo bandas PRE-REGISTRADAS (emitidas y selladas en
+                        # un commit antes de conocerse el cierre). Las reconstruidas son
+                        # lo que el modelo actual habria dicho, no lo que dijo.
+                        _base = _pre if len(_pre) >= 30 else _ok
+                        _cacc = _base.mean() * 100
+                        _nrec = int(len(_ok) - len(_pre))
+                        st.metric("Cobertura acumulada", f"{_cacc:.1f}%",
+                                  f"n = {len(_base)} pre-registradas"
+                                  + (f" · {_nrec} reconstruidas aparte" if _nrec else ""),
+                                  delta_color="off",
+                                  help="Solo cuentan las bandas emitidas antes de conocerse "
+                                       "el resultado. Las filas con origen=reconstruido se "
+                                       "excluyen del titular porque no estaban pre-registradas.")
                     elif _n_eval > 0:
-                        _dentro = int(hl['dentro_banda_95'].dropna().astype(bool).sum())
+                        _dentro = int(a_bool(hl['dentro_banda_95']).dropna().sum())
                         st.metric("Dentro de banda", f"{_dentro} de {_n_eval}",
                                   "muestra aún corta", delta_color="off",
                                   help="Se necesitan ~30 días evaluados para que un porcentaje "
@@ -2288,7 +2317,7 @@ if st.session_state.get('listo') and all(k in st.session_state for k in _CLAVES)
                 figt.add_trace(go.Scatter(x=p['fecha'], y=p['cierre'], name='Cierre real',
                                           line=dict(color=COLOR_ACTUAL, width=2)))
                 if 'dentro_banda_95' in p.columns:
-                    out = p[~p['dentro_banda_95'].astype(bool)]
+                    out = p[a_bool(p['dentro_banda_95']) == False]  # noqa: E712
                     if len(out):
                         figt.add_trace(go.Scatter(x=out['fecha'], y=out['cierre'], mode='markers',
                                                   name='Fuera de banda',

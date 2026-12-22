@@ -501,6 +501,21 @@ def rescatar_evaluaciones(hist_log, px, d, bar_id):
     return hl, rellenadas, len(nuevas)
 
 
+def a_bool(serie):
+    """Convierte la columna de aciertos a booleano de verdad.
+
+    'dentro_banda_95' arrastra DOS codificaciones: 1.0/0.0, que escribian las
+    versiones hasta la 4.1, y True/False, que escribe la 4.2. Al releer el CSV
+    pandas entrega la columna mezclada como TEXTO, y en Python bool('False') es
+    True: cualquier cadena no vacia lo es. Con .astype(bool) toda violacion
+    contaba como acierto y la cobertura salia 100%, que fue justo lo que mostro
+    la app el 10-dic sobre 585 observaciones. Nunca usar .astype(bool) aqui.
+    """
+    return (serie.astype(str).str.strip().str.lower()
+            .map({'true': True, '1.0': True, '1': True, 'si': True,
+                  'false': False, '0.0': False, '0': False, 'no': False}))
+
+
 def ciclo_har(d_hasta, base_close):
     """Un ciclo completo del motor: ajuste, recalibracion MZ y banda a 1 barra.
 
@@ -705,7 +720,10 @@ def main():
     # 'reconstruido' y no debe sumarse a la cobertura publicada sin declararlo.
     # El tope mantiene esto en huecos recientes: reconstruir meses de historia
     # con un modelo que ha cambiado de version seria reescribir el pasado.
-    MAX_REPARAR = 40
+    # Solo huecos RECIENTES. El tope de 40 acota cada corrida; sin un corte por
+    # fecha, corrida tras corrida la reparacion avanza hacia atras y acaba
+    # reescribiendo meses de historia con un modelo que ya cambio de version.
+    MAX_REPARAR, REPARAR_DIAS = 40, 7
     if len(hist_log) and 'dentro_banda_95' in hist_log.columns:
         for _c in ('dentro_banda_95', 'sigma_emitida', 'error_vol_%',
                    'banda_lo_95', 'banda_hi_95', 'origen'):
@@ -713,9 +731,11 @@ def main():
                 hist_log[_c] = None
             hist_log[_c] = hist_log[_c].astype(object)
         _tsl = pd.to_datetime(hist_log['fecha'], errors='coerce')
+        _corte = last_date - pd.Timedelta(days=REPARAR_DIAS)
         _sin = [i for i in range(len(hist_log))
                 if pd.isna(hist_log['dentro_banda_95'].iloc[i])
-                and pd.notna(_tsl.iloc[i]) and _tsl.iloc[i] != last_date][-MAX_REPARAR:]
+                and pd.notna(_tsl.iloc[i]) and _tsl.iloc[i] != last_date
+                and _tsl.iloc[i] >= _corte][-MAX_REPARAR:]
         _rep = 0
         for _i in _sin:
             _t = _tsl.iloc[_i]
@@ -958,7 +978,8 @@ def main():
     tail = comb.tail(W)
 
     cov = tail['dentro_banda_95'].dropna() if 'dentro_banda_95' in tail else pd.Series(dtype=float)
-    row['cobertura_rodante_90d'] = round(cov.astype(bool).mean() * 100, 1) if len(cov) else None
+    cov = a_bool(cov).dropna()
+    row['cobertura_rodante_90d'] = round(cov.mean() * 100, 1) if len(cov) else None
 
     ev = pd.to_numeric(tail.get('error_vol_%', pd.Series(dtype=float)), errors='coerce').dropna()
     row['error_vol_medio_90d'] = round(float(ev.mean()), 1) if len(ev) else None
@@ -978,6 +999,17 @@ def main():
     # vivo: se marcan como tales para que la columna sea legible de principio a fin.
     if 'origen' in out.columns:
         out['origen'] = out['origen'].fillna('vivo')
+    if 'dentro_banda_95' in out.columns:
+        out['dentro_banda_95'] = a_bool(out['dentro_banda_95'])
+        # 'cobertura_rodante_90d' es un valor DERIVADO, no una observacion: se
+        # recalcula entero. Los guardados entre el 4 y el 10-dic salieron del
+        # .astype(bool) roto y decian 100% teniendo violaciones dentro de la
+        # ventana. Recalcular no toca ninguna evaluacion, solo rehace una media
+        # mal hecha, y de paso incorpora las filas que el rescate recupero.
+        _ok = out['dentro_banda_95'].astype('float64')
+        out['cobertura_rodante_90d'] = (
+            _ok.rolling(CONFIG['ROLLING_WINDOW'], min_periods=1).mean() * 100
+        ).round(1)
     # LATIDO (v4.1). Se escribe en TODA corrida, incluso si la fila se descarta
     # por datos estancados. Sin el, "el monitor no corrio" y "corrio pero la
     # fuente no avanzo" son indistinguibles desde la app, que era justo la
