@@ -1,9 +1,9 @@
 {
-  "ran_at_utc": "2026-12-23T05:48:05+00:00",
+  "ran_at_utc": "2026-12-23T15:41:21+00:00",
   "bar": "8h",
-  "last_bar": "2026-12-22 16:00:00",
+  "last_bar": "2026-12-23 00:00:00",
   "source": "Kraken (8h)",
   "stale": false,
-  "n_velas": 709,
+  "n_velas": 710,
   "model_version": "HAR-RV-4.2-8h"
 }
